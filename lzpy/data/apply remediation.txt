@@ -1,0 +1,409 @@
+-- Last Z live graphics remediation patch (xLua)
+-- Scope:
+--   1. Hardened IsNull(o) & table.count(t) xLua/C# fallbacks
+--   2. Camera Depth Buffer Clamp (Near=20.0, Far=12000.0 -> 600:1 Ratio)
+--   3. QualitySettings + URP Shadow Normalization (Offset=0.8, Dist=150.0, Cascades=2)
+--   4. WorldPointAdjuster & LOD Hysteresis Padding (Anti-Thrashing 3D <-> 2D)
+
+-- - Hardened xLua compatibility helpers (IsNull & table.count)
+local function IsNull(o)
+    if o == nil then return true end
+    if type(o) == "userdata" then
+        local ok, res = pcall(function() return o:Equals(nil) end)
+        if ok then return res end
+    end
+    return false
+end
+_G.IsNull = _G.IsNull or IsNull
+
+local function SafeTableCount(t)
+    if t == nil then return 0 end
+    if type(t) == "table" then
+        local n = 0
+        for _ in pairs(t) do n = n + 1 end
+        return n
+    end
+    if type(t) == "userdata" then
+        local okC, c = pcall(function() return t.Count end)
+        if okC and type(c) == "number" then return c end
+        local okL, l = pcall(function() return t.Length end)
+        if okL and type(l) == "number" then return l end
+    end
+    return 0
+end
+
+if type(table) == "table" and type(table.count) ~= "function" then
+    table.count = SafeTableCount
+end
+
+-- - Main live remediation entrypoint
+local function ApplyLastZLiveRemediation()
+    local logOut = {}
+    local function log(msg) table.insert(logOut, msg) end
+
+    local app = CS.UnityEngine.Application
+    local qs = CS.UnityEngine.QualitySettings
+    local gs = CS.UnityEngine.Rendering and CS.UnityEngine.Rendering.GraphicsSettings
+    local ws = SceneManager and SceneManager.World
+    local wpm = DataCenter and DataCenter.WorldPointManager
+
+    local flags = CS.System.Reflection.BindingFlags
+    local toInt = CS.System.Convert.ToInt32
+    local allFlags = toInt(flags.Public) + toInt(flags.NonPublic) + toInt(flags.Instance)
+
+    -- - Camera depth precision clamp (Near=20.0, Far=12000.0 -> 600:1 Ratio)
+    local TARGET_NEAR = 20.0
+    local TARGET_FAR  = 12000.0
+
+    -- Neutralize any rogue 5.0s TimerManager heartbeat resetting Near=3.0 / Far=35000.0
+    local tm = TimerManager and TimerManager:GetInstance()
+    if tm then
+        if tm.__update_timer then
+            for timerObj, _ in pairs(tm.__update_timer) do
+                if type(timerObj) == "table" and timerObj.one_shot == true and timerObj.obj_not_nil == false and timerObj.delay == 5.0 then
+                    timerObj.over = true
+                    timerObj.target_func = function() end
+                    tm.__update_timer[timerObj] = nil
+                end
+            end
+        end
+        if not tm._safeDelayInvokeWrapped then
+            tm._safeDelayInvokeWrapped = true
+            local origDelayInvoke = tm.DelayInvoke
+            tm.DelayInvoke = function(self, func, delay, ...)
+                if delay == 5.0 and type(func) == "function" and func ~= _G._cleanHeartbeatFunc then
+                    local dinfo = debug and debug.getinfo and debug.getinfo(func, "S")
+                    if dinfo and string.find(tostring(dinfo.short_src), "%[string") then
+                        return -- Block legacy 35000/3.0 heartbeat loop from re-arming
+                    end
+                end
+                return origDelayInvoke(self, func, delay, ...)
+            end
+        end
+    end
+
+    local clampedCams = 0
+    local allCams = CS.UnityEngine.Camera.allCameras
+    if allCams then
+        for i = 0, allCams.Length - 1 do
+            local cam = allCams[i]
+            if not IsNull(cam) then
+                if cam.orthographic then
+                    -- Keep orthographic UI cameras (UICamera) from clipping UI layers
+                    if cam.nearClipPlane > 0 then
+                        cam.nearClipPlane = -100.0
+                    end
+                else
+                    cam.nearClipPlane = TARGET_NEAR
+                    cam.farClipPlane  = TARGET_FAR
+                    clampedCams = clampedCams + 1
+                end
+            end
+        end
+    end
+
+    local mainCam = CS.UnityEngine.Camera.main
+    if not IsNull(mainCam) and not mainCam.orthographic then
+        mainCam.nearClipPlane = TARGET_NEAR
+        mainCam.farClipPlane  = TARGET_FAR
+    end
+
+    if ws and ws.Camera then
+        ws.Camera.ReCalcFarPlane = function(self, camDist)
+            if not IsNull(self.camera) then
+                self.camera.nearClipPlane = TARGET_NEAR
+                self.camera.farClipPlane  = TARGET_FAR
+            end
+        end
+        if not IsNull(ws.Camera.camera) then
+            ws.Camera.camera.nearClipPlane = TARGET_NEAR
+            ws.Camera.camera.farClipPlane  = TARGET_FAR
+        end
+    end
+    log(string.format("Cameras clamped=%d (Near=%.1f, Far=%.1f, Ratio=600:1)", clampedCams, TARGET_NEAR, TARGET_FAR))
+
+    -- - Quality settings & URP shadow pipeline normalization
+    if qs then
+        qs.shadowNearPlaneOffset = 0.8
+        qs.shadowDistance        = 150.0
+        qs.shadowCascades        = 2
+    end
+
+    -- Synchronize UniversalRenderPipelineAsset_High so URP honors Distance=150 & Cascades=2
+    if gs then
+        local rp = gs.currentRenderPipeline or gs.renderPipelineAsset
+        if not IsNull(rp) then
+            rp.shadowDistance     = 150.0
+            rp.shadowCascadeCount = 2
+            rp.shadowDepthBias    = 1.2
+            rp.shadowNormalBias   = 1.2
+
+            local t = rp:GetType()
+            local fRes = t:GetField("m_MainLightShadowmapResolution", allFlags)
+            if fRes then
+                local v2048 = CS.System.Enum.ToObject(fRes.FieldType, toInt(2048))
+                fRes:SetValue(rp, v2048)
+            end
+        end
+    end
+    log("Shadows normalized (NearOffset=0.8, Dist=150.0, Cascades=2)")
+
+    -- - WorldPointAdjuster & LOD hysteresis padding (3D mesh <-> 2D icon)
+    -- Hysteresis configuration:
+    --   * 3D Models + Near Labels stay visible in LOD 1..2 (and hold through LOD 3
+    --     when zooming OUT from near view until LOD >= 4 is crossed, or after a
+    --     0.35s stabilization window).
+    --   * 2D Far Icons + Far Labels stay visible in LOD 3..12 (and hold when zooming
+    --     IN from far view until LOD <= 2 is stably reached).
+    local HYSTERESIS_COOLDOWN = 0.35 -- seconds minimum hold before flipping 3D <-> 2D band
+
+    local function ConfigureAdjusterWithHysteresis(adj)
+        if IsNull(adj) then return false end
+        local f = adj:GetType():GetField("settings", allFlags)
+        local arr = f and f:GetValue(adj)
+        if not arr or arr.Length == 0 then return false end
+
+        local settingType = arr:GetType():GetElementType()
+        local tF = settingType:GetField("targets", allFlags)
+        local lF = settingType:GetField("showLods", allFlags)
+
+        for i = 0, arr.Length - 1 do
+            local s = arr[i]
+            local targets = tF and tF:GetValue(s)
+            local isModel = false
+            local isFarIcon = false
+            local isNearLabel = false
+            local isFarLabel = false
+
+            if targets and targets.Length > 0 then
+                for t = 0, targets.Length - 1 do
+                    local tObj = targets[t]
+                    local tname = (not IsNull(tObj) and tObj.name) or ""
+                    if tname == "ModelGo" or tname == "Model" or tname == "ModelInstance" then
+                        isModel = true
+                    elseif tname == "Icon" or tname == "IconHouse" or tname == "IconNormal" or tname == "FarIcon" or tname == "lodSetObj" then
+                        isFarIcon = true
+                    elseif string.find(tname, "Near") or string.find(tname, "ModelHead") then
+                        isNearLabel = true
+                    elseif string.find(tname, "Far") or string.find(tname, "IconHead") then
+                        isFarLabel = true
+                    end
+                end
+            end
+
+            local llist = lF and lF:GetValue(s)
+            if llist then
+                llist:Clear()
+                if isModel or isNearLabel then
+                    -- 3D Mesh & Near Labels strictly assigned to Near Band (LOD 1..2)
+                    llist:Add(toInt(1))
+                    llist:Add(toInt(2))
+                elseif isFarIcon or isFarLabel then
+                    -- 2D Far Icons & Far Labels strictly assigned to Far Band (LOD 3..12)
+                    for l = 3, 12 do
+                        llist:Add(toInt(l))
+                    end
+                else
+                    if arr.Length >= 4 and i < 2 then
+                        llist:Add(toInt(1))
+                        llist:Add(toInt(2))
+                    else
+                        for l = 3, 12 do
+                            llist:Add(toInt(l))
+                        end
+                    end
+                end
+            end
+        end
+        return true
+    end
+
+    -- Compute hysteresis-stabilized LOD level for 3D <-> 2D transitions:
+    -- Prevents rapid toggling when camera sits on the LOD 2 <-> LOD 3 boundary.
+    _G._lastStableBand = _G._lastStableBand or "NEAR" -- "NEAR" (<=2) or "FAR" (>=3)
+    _G._lastBandSwitchTime = _G._lastBandSwitchTime or 0
+
+    local function GetHysteresisLod(rawLod)
+        local now = CS.UnityEngine.Time.unscaledTime
+        local curBand = _G._lastStableBand
+
+        if curBand == "NEAR" then
+            -- Hysteresis padding when zooming out:
+            -- Require either LOD >= 4 immediately, or LOD == 3 held past cooldown
+            if rawLod >= 4 or (rawLod == 3 and (now - _G._lastBandSwitchTime) >= HYSTERESIS_COOLDOWN) then
+                _G._lastStableBand = "FAR"
+                _G._lastBandSwitchTime = now
+                return math.max(3, rawLod)
+            else
+                return math.min(2, rawLod) -- Hold in NEAR band (LOD 2) to prevent boundary flicker
+            end
+        else
+            -- Hysteresis padding when zooming in:
+            -- Require either LOD == 1 immediately, or LOD == 2 held past cooldown
+            if rawLod <= 1 or (rawLod == 2 and (now - _G._lastBandSwitchTime) >= HYSTERESIS_COOLDOWN) then
+                _G._lastStableBand = "NEAR"
+                _G._lastBandSwitchTime = now
+                return math.min(2, rawLod)
+            else
+                return math.max(3, rawLod) -- Hold in FAR band (LOD 3) to prevent boundary flicker
+            end
+        end
+    end
+
+    local function ApplySafeLodToAdjuster(adj, rawLod)
+        if IsNull(adj) then return end
+        local stableLod = GetHysteresisLod(rawLod or (wpm and wpm.lodLv) or 1)
+        adj:UpdateLod(stableLod)
+    end
+
+    -- Hook WorldPointObject.SetAutoAdjustLod & OnLodChanged for future spawns
+    if WorldPointObject and not WorldPointObject.__hysteresisPatched then
+        WorldPointObject.__hysteresisPatched = true
+        local origSetAutoAdjustLod = WorldPointObject.SetAutoAdjustLod
+        WorldPointObject.SetAutoAdjustLod = function(self, ...)
+            if origSetAutoAdjustLod then origSetAutoAdjustLod(self, ...) end
+            if not IsNull(self.adjuster) then
+                ConfigureAdjusterWithHysteresis(self.adjuster)
+                ApplySafeLodToAdjuster(self.adjuster, wpm and wpm.lodLv or 1)
+            end
+        end
+    end
+
+    -- Hook WorldInstancedRepresentation & WorldBuildObjectInstancedLod with hysteresis band
+    local ok_wir, wir = pcall(require, "SlgEngine.DataCenter.WorldPointManager.WorldInstancedRepresentation")
+    if ok_wir and wir then
+        wir._ApplyInstancedLodState = function(self, info, forceAll)
+            local stableLod = GetHysteresisLod(self.lodLv or (wpm and wpm.lodLv) or 1)
+            if stableLod <= 2 then
+                self:RefreshInstancedModel(info, forceAll)
+                if self.DestroyInstancedFarIcon then self:DestroyInstancedFarIcon() end
+            else
+                self:RemoveInstancedModel()
+                self:RefreshInstancedFarIcon(info, forceAll)
+            end
+            self:RefreshInstancedLabel(info)
+        end
+    end
+
+    local ok_wboil, wboil = pcall(require, "SlgEngine.DataCenter.WorldPointManager.WorldBuildObjectInstancedLod")
+    if ok_wboil and wboil then
+        wboil.OnLodChanged = function(self, lod)
+            local stableLod = GetHysteresisLod(lod or 1)
+            if self.lodLv == stableLod then return end
+            local oldLod = self.lodLv or 0
+            self.lodLv = stableLod
+            local oldNear = oldLod <= 2
+            local newNear = stableLod <= 2
+            if oldNear ~= newNear then
+                local info = wpm and wpm:GetPointInfo(self.pointIndex)
+                if info ~= nil then self:_RefreshData(info) end
+                if newNear then
+                    if self.DestroyFarIcon then self:DestroyFarIcon() end
+                    if info then
+                        self:CreateModelInstance(info)
+                        self:CreateLabel(info)
+                    end
+                else
+                    if self.DestroyModelInstance then self:DestroyModelInstance() end
+                    if info then
+                        self:CreateFarIcon(info)
+                        self:CreateLabel(info)
+                    end
+                end
+            end
+            self:_OnLodSwitched()
+            self:UpdateTargetAnchor()
+        end
+    end
+
+    -- Add Schmitt-trigger spatial hysteresis (Enter=52 tiles, Exit=60 tiles) to 3D Proximity Gate
+    local outPos  = CS.UnityEngine.Vector3(-10000, 0, -10000)
+    local zeroPos = CS.UnityEngine.Vector3.zero
+    local ENTER_DIST = 52 -- Show 3D model when within 52 tiles
+    local EXIT_DIST  = 60 -- Hide 3D model only when beyond 60 tiles (8-tile hysteresis deadband)
+
+    local function RunHysteresisProximityGate()
+        if not wpm then return end
+        local objMap = wpm.allObj or wpm.pointList
+        if not objMap then return end
+
+        local camX = (wpm.reqPos and wpm.reqPos.x) or 600
+        local camY = (wpm.reqPos and wpm.reqPos.y) or 600
+        local stableLod = GetHysteresisLod(wpm.lodLv or 1)
+
+        for _, obj in pairs(objMap) do
+            local pType = obj.pointType or (obj.GetPointType and obj:GetPointType())
+            if (pType == 6 or pType == 4 or pType == 11 or pType == 15) and not IsNull(obj.gameObject) then
+                local px = obj._cachedTileX
+                local py = obj._cachedTileY
+                if not px or not py then
+                    px, py = SceneUtils.IndexToTileXY(obj.pointIndex)
+                    obj._cachedTileX = px
+                    obj._cachedTileY = py
+                end
+
+                local dx = math.abs(px - camX)
+                local dy = math.abs(py - camY)
+
+                local modelT = obj._cachedModelT
+                if IsNull(modelT) then
+                    modelT = obj.gameObject.transform:Find("ModelGo") or obj.gameObject.transform:Find("Model")
+                    obj._cachedModelT = modelT
+                end
+
+                if not IsNull(modelT) then
+                    local isCurrentlyCulled = (modelT.localPosition.x < -1000)
+                    local shouldShow3D = false
+
+                    if stableLod <= 2 then
+                        if isCurrentlyCulled then
+                            shouldShow3D = (dx <= ENTER_DIST and dy <= ENTER_DIST)
+                        else
+                            shouldShow3D = (dx <= EXIT_DIST and dy <= EXIT_DIST)
+                        end
+                    end
+
+                    if shouldShow3D and isCurrentlyCulled then
+                        modelT.localPosition = zeroPos
+                    elseif (not shouldShow3D) and (not isCurrentlyCulled) then
+                        modelT.localPosition = outPos
+                    end
+                end
+            end
+        end
+    end
+
+    if ws and ws.Camera then
+        local afterTbl = ws.Camera.AfterUpdate or ws.Camera.AfterUpdateAction
+        if type(afterTbl) == "table" then
+            afterTbl["Proximity3DGate"] = RunHysteresisProximityGate
+        end
+    end
+
+    -- Apply hysteresis adjuster settings to all currently active world objects
+    local adjustedCount = 0
+    local totalActivePoints = 0
+    if wpm then
+        local activeMap = wpm.allObj or wpm.pointList
+        totalActivePoints = SafeTableCount(activeMap)
+        if activeMap then
+            local curLod = wpm.lodLv or 1
+            for _, pt in pairs(activeMap) do
+                if pt and not IsNull(pt.adjuster) then
+                    if ConfigureAdjusterWithHysteresis(pt.adjuster) then
+                        ApplySafeLodToAdjuster(pt.adjuster, curLod)
+                        adjustedCount = adjustedCount + 1
+                    end
+                end
+            end
+        end
+        RunHysteresisProximityGate()
+    end
+
+    log(string.format("LOD Hysteresis active (Points=%d, AdjustersPatched=%d, Cooldown=%.2fs, SpatialDeadband=%d-%d tiles)",
+        totalActivePoints, adjustedCount, HYSTERESIS_COOLDOWN, ENTER_DIST, EXIT_DIST))
+
+    return "[OK] " .. table.concat(logOut, " | ")
+end
+
+return ApplyLastZLiveRemediation()

@@ -8,6 +8,9 @@
     <BuildDependency Project="Sbroenne.WindowsMcp/Sbroenne.WindowsMcp.csproj" />
     <BuildDependency Project="WindowsMCP Integrated/WindowsMCP Integrated.csproj" />
   </Project>
+  <Project Path="lzpy/lzpy.pyproj" Type="888888a0-9f3d-457c-b088-3a5042f75d52" Id="1dc1d1d8-6a1d-45b2-b369-768c7138a57c">
+    <Build Project="false" />
+  </Project>
   <Project Path="Sbroenne.WindowsMcp/Sbroenne.WindowsMcp.csproj" />
   <Project Path="WindowsMCP Integrated.Services/WindowsMCP Integrated.Services.csproj" />
   <Project Path="WindowsMCP Integrated/WindowsMCP Integrated.csproj" Id="5b3070eb-a20c-401e-88dc-96282dbf93c0">

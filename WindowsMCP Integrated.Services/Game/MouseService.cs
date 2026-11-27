@@ -55,10 +55,11 @@ namespace WindowsMCP_Integrated
         public async Task<bool> ClickPositionAndForgetAsync(System.Drawing.Point? point, bool antiDetect = false)
         {
             _logger.Trace($"Clicking mouse {point} with anti-detect at {antiDetect}");
+            var getAntiDetectPoint = () => (antiDetect ? +Random.Shared.Next(-12, 11) : 0);
             MouseControlResult? clickResult;
             if (point.HasValue)
             {
-                clickResult = await ClickAsyncCore(point.Value.X + (antiDetect ? +Random.Shared.Next(-4, 4) : 0), point.Value.Y + (antiDetect ? +Random.Shared.Next(-4, 4) : 0));
+                clickResult = await ClickAsyncCore(point.Value.X + getAntiDetectPoint(), point.Value.Y + getAntiDetectPoint());
             }
             else
             {

@@ -32,7 +32,7 @@ public sealed class ProcessCommand : Command
                     throw new ArgumentException($"'{transformationName}' is not a valid ColorConversionCodes value.");
                 }
 
-                processor.NormalizeCore(transformation, saveOutput);
+                processor.Normalize(transformation, saveOutput);
             },
             transformationOption));
         imageCommand.Subcommands.Add(CreateImageOperationCommand(

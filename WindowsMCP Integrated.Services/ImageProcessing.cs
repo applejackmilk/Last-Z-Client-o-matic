@@ -44,9 +44,6 @@ namespace WindowsMCP_Integrated
                 textDetectionModel.SetUnclipRatio(2.0);
                 textDetectionModel.SetMaxCandidates(200);
                 textDetectionModel.SetInputSize(new Size(736, 736));
-                // Matches OpenCV Zoo's own ppocr_det.py exactly, including the (unusual but
-                // intentional) lack of SwapRB - the mean/scale triple is applied directly to OpenCV's
-                // BGR channel order, not RGB.
                 textDetectionModel.SetInputMean(new Scalar(122.67891434, 116.66876762, 104.00698793));
                 textDetectionModel.SetInputScale(new Scalar(1.0 / 255.0));
                 textDetectionModel.SetInputSwapRB(false);
@@ -95,7 +92,7 @@ namespace WindowsMCP_Integrated
         }
         public string DetectTextDebugImage(string source, string destination)
         {
-            EnsureModelLoaded();
+                        EnsureModelLoaded();
 
             var src = new Mat(source);
             using var dst = src.Clone();
@@ -108,9 +105,10 @@ namespace WindowsMCP_Integrated
             for (int i = 0; i < orderedRect.Length; i++)
             {
                 RotatedRect rectangle = orderedRect[i];
-                Cv2.Rectangle(dst, rectangle.BoundingRect(), Scalar.BlueViolet, 1, LineTypes.Link4);
+                Scalar boundingColor = new Scalar(Random.Shared.Next(60, 255), Random.Shared.Next(60, 255), Random.Shared.Next(60, 255));
+                Cv2.Rectangle(dst, rectangle.BoundingRect(), boundingColor, 1, LineTypes.Link4);
                 Cv2.PutText(dst, $"{rectangle.BoundingRect().X}, {rectangle.BoundingRect().Y} center: {(rectangle.BoundingRect().Width / 2) + rectangle.BoundingRect().X}", new OpenCvSharp.Point(rectangle.BoundingRect().X, rectangle.BoundingRect().Y),
-                HersheyFonts.HersheySimplex, 1, new Scalar(0, 255, 0));
+                HersheyFonts.HersheyPlain, 0.7, boundingColor);
                 var (text, confidence) = RecognizeRegionTesseract(src, rectangle.Points());
 
                 _logger.Trace($"{Math.Round(rectangle.BoundingRect().Right / 5.0) * 5},{rectangle.BoundingRect().Left},{rectangle.BoundingRect().Top},{rectangle.BoundingRect().Right},{rectangle.BoundingRect().Bottom},{rectangle.Center},\"{text}\",{confidence}");
@@ -166,8 +164,9 @@ namespace WindowsMCP_Integrated
             Cv2.ImEncode(".png", padded, out byte[] png);
             using var img = TesseractOCR.Pix.Image.LoadFromMemory(png);
 
+            
             // The crop is a single line of text
-            Cv2.ImWrite("", padded);
+            Cv2.ImWrite(@$"D:\Development\WindowsMCP Integrated\Screenshots\FullWindow_{Random.Shared.Next().ToString("N0")}.png", padded);
 
 
             return _tesseractService.ProcessImage(img);
@@ -256,37 +255,7 @@ namespace WindowsMCP_Integrated
         }
 
         // Default normalization is grayscale conversion, but you can specify other color conversions if needed.
-        public ImageProcessing Normalize(ColorConversionCodes transformation = ColorConversionCodes.BGR2GRAY, bool saveOutput = false)
-        {
-            var conversionCodes = new HashSet<ColorConversionCodes>
-            {
-                transformation,
-                //ColorConversionCodes.BGR2HSV,
-                //ColorConversionCodes.BGR2Lab,
-                //ColorConversionCodes.BGR2YCrCb,
-                //ColorConversionCodes.BGR2Luv,
-                //ColorConversionCodes.BGR2HLS,
-                //ColorConversionCodes.BGR2XYZ,
-                //ColorConversionCodes.BGR2YUV,
-            };
-            var originalImage = RequireImage().Clone();
-            for (int i = 0; i < conversionCodes.Count; i++)
-            {
-                try
-                {
-                    ReplaceImage(originalImage.Clone());
-                    NormalizeCore(conversionCodes.ElementAt(i), saveOutput);
-                }
-                catch (Exception)
-                {
-
-                    _logger.Error($"Normalization failed for color conversion: {conversionCodes.ElementAt(i)}. Continuing with next conversion.");
-                }
-            }
-            originalImage?.Dispose();
-            return this;
-        }
-        public ImageProcessing NormalizeCore(ColorConversionCodes transformation, bool saveOutput = false)
+        public ImageProcessing Normalize(ColorConversionCodes transformation, bool saveOutput = false)
         {
             var source = RequireImage();
             var normalized = new Mat();

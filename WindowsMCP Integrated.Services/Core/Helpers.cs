@@ -41,7 +41,7 @@ namespace WindowsMCP_Integrated.Core
 
         internal static void ThrottleFastClick(int max)
         {
-            var tmpRndTime = Random.Shared.Next(0 + Random.Shared.Next(0, 20), 300);
+            var tmpRndTime = Random.Shared.Next(0 + Random.Shared.Next(0, 20), 175);
             ThrottleThread(tmpRndTime);
             Debug.WriteLine($"{tmpRndTime} from max {max}");
         }
