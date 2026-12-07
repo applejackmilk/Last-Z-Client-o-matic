@@ -155,5 +155,4 @@ def main():
     fetch_active_alliance_data()
 
 if __name__ == "__main__":
-    if(arg)
     main()

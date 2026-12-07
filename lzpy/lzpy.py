@@ -37,4 +37,6 @@ def fetch_profiles_for_states(states):
 
 from src import fetch_vs_rankings
 
-map_intel.main()
+#map_intel.main()
+
+fetch_profiles_for_states(list(range(689,705)))
